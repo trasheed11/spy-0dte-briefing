@@ -209,7 +209,7 @@ The expected move is a rough volatility estimate, not an options-implied forecas
         calendar_text += "\n- Source: Official BLS calendar."
 
     except Exception as exc:
-        calendar_text = f"- BLS calendar UNAVAILABLE: {type(exc).__name__}. Releases remain unverified."
+        calendar_text = f"- BLS calendar UNAVAILABLE: {exc}. Releases remain unverified."
 
     calendar_text += "\n- Coverage is limited to BLS. Federal Reserve, BEA and Census releases are not yet verified."
     print(calendar_text)
