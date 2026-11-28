@@ -154,26 +154,65 @@ The expected move is a rough volatility estimate, not an options-implied forecas
 
     # 4. Existing Finnhub economic calendar and news retrieval.
     finnhub_key = os.environ["FINNHUB_API_KEY"]
-    cal_url = "https://finnhub.io/api/v1/calendar/economic"
-    cal_events = []
-    try:
-        cal_response = requests.get(cal_url, params={"from": today_str, "to": today_str}, headers={"X-Finnhub-Token": finnhub_key}, timeout=10)
-        cal_response.raise_for_status()
-        cal_data = cal_response.json().get("economicCalendar", [])
-        for ev in cal_data:
-            if ev.get("country") == "US" and ev.get("impact") in ["high", "medium"]:
-                utc_time_str = ev.get("time", "")
-                az_time_display = utc_time_str
-                try:
-                    dt_utc = datetime.strptime(utc_time_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=ZoneInfo("UTC"))
-                    az_time_display = dt_utc.astimezone(AZ_TZ).strftime("%I:%M %p MST")
-                except Exception:
-                    pass
-                cal_events.append(f"- [{ev.get('impact').upper()}] {az_time_display}: {ev.get('event')} (Est: {ev.get('estimate')}, Prev: {ev.get('prev')})")
-    except Exception as e:
-        cal_events.append(f"- Could not load calendar: {e}")
+   # Official BLS economic calendar
+    import re
 
-    calendar_text = "\n".join(cal_events) if cal_events else "- No major high/medium US economic releases scheduled today."
+    cal_url = "https://www.bls.gov/schedule/news_release/bls.ics"
+    cal_events = []
+
+    try:
+        cal_response = requests.get(
+            cal_url,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=20,
+        )
+        cal_response.raise_for_status()
+
+        text = re.sub(r"\r?\n[ \t]", "", cal_response.text)
+        events = re.findall(
+            r"BEGIN:VEVENT\r?\n(.*?)\r?\nEND:VEVENT",
+            text,
+            re.S,
+        )
+
+        if "BEGIN:VCALENDAR" not in text or "END:VCALENDAR" not in text or not events:
+            raise ValueError("Unexpected BLS calendar format")
+
+        for event in events:
+            fields = [line.partition(":") for line in event.splitlines()]
+            start_key, _, start = next(
+                item for item in fields if item[0].split(";")[0] == "DTSTART"
+            )
+            _, _, title = next(
+                item for item in fields if item[0].split(";")[0] == "SUMMARY"
+            )
+
+            if len(start) == 8 and start.isdigit():
+                if datetime.strptime(start, "%Y%m%d").date().isoformat() == today_str:
+                    cal_events.append(f"- [BLS] Time not specified: {title}")
+                continue
+
+            release = datetime.fromisoformat(start)
+
+            if release.tzinfo is None:
+                match = re.search(r"(?:^|;)TZID=([^;]+)", start_key)
+                tzid = match.group(1).strip('"') if match else "America/New_York"
+                zone = NY_TZ if tzid in ("Eastern Standard Time", "US/Eastern", "America/New_York") else ZoneInfo(tzid)
+                release = release.replace(tzinfo=zone)
+
+            release_az = release.astimezone(AZ_TZ)
+
+            if release_az.date().isoformat() == today_str:
+                cal_events.append(f"- [BLS] {release_az:%I:%M %p} MST: {title}")
+
+        calendar_text = "\n".join(cal_events) if cal_events else "- No releases for today found in the BLS calendar."
+        calendar_text += "\n- Source: Official BLS calendar."
+
+    except Exception as exc:
+        calendar_text = f"- BLS calendar UNAVAILABLE: {type(exc).__name__}. Releases remain unverified."
+
+    calendar_text += "\n- Coverage is limited to BLS. Federal Reserve, BEA and Census releases are not yet verified."
+    print(calendar_text)
 
     news_url = "https://finnhub.io/api/v1/news"
     headlines = []
