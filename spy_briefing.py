@@ -154,65 +154,70 @@ The expected move is a rough volatility estimate, not an options-implied forecas
 
     # 4. Existing Finnhub economic calendar and news retrieval.
     finnhub_key = os.environ["FINNHUB_API_KEY"]
-   # Official BLS economic calendar
-    import re
-
-    cal_url = "https://www.bls.gov/schedule/news_release/bls.ics"
-    cal_events = []
+       # Economic calendar via ShowMyTrades
+    cal_url = "https://showmytrades.com/api/public/calendar/v1"
+    calendar_day = now_az.date()
+    if now_az.weekday() >= 5:
+        calendar_day += timedelta(days=7 - now_az.weekday())
 
     try:
         cal_response = requests.get(
             cal_url,
-            headers={"User-Agent": "Mozilla/5.0"},
+            params={"currency": "USD", "impact": "high,medium", "days": 7},
             timeout=20,
         )
         cal_response.raise_for_status()
+        payload = cal_response.json()
+        events = payload["events"]
+        if not isinstance(events, list) or payload["count"] != len(events):
+            raise ValueError("Unexpected calendar response")
 
-        text = re.sub(r"\r?\n[ \t]", "", cal_response.text)
-        events = re.findall(
-            r"BEGIN:VEVENT\r?\n(.*?)\r?\nEND:VEVENT",
-            text,
-            re.S,
-        )
+        window_start = datetime.fromisoformat(payload["from"].replace("Z", "+00:00"))
+        window_end = datetime.fromisoformat(payload["to"].replace("Z", "+00:00"))
+        day_start = datetime.combine(calendar_day, clock_time.min, tzinfo=AZ_TZ)
+        day_end = day_start + timedelta(days=1)
 
-        if "BEGIN:VCALENDAR" not in text or "END:VCALENDAR" not in text or not events:
-            raise ValueError("Unexpected BLS calendar format")
-
-        for event in events:
-            fields = [line.partition(":") for line in event.splitlines()]
-            start_key, _, start = next(
-                item for item in fields if item[0].split(";")[0] == "DTSTART"
-            )
-            _, _, title = next(
-                item for item in fields if item[0].split(";")[0] == "SUMMARY"
-            )
-
-            if len(start) == 8 and start.isdigit():
-                if datetime.strptime(start, "%Y%m%d").date().isoformat() == today_str:
-                    cal_events.append(f"- [BLS] Time not specified: {title}")
+        cal_events = []
+        for ev in events:
+            if ev["currency"] != "USD" or ev["impact"] not in ("high", "medium"):
+                continue
+            release = datetime.fromisoformat(ev["time"].replace("Z", "+00:00"))
+            if release.tzinfo is None:
+                raise ValueError("Missing release timezone")
+            release_az = release.astimezone(AZ_TZ)
+            if release_az.date() != calendar_day:
                 continue
 
-            release = datetime.fromisoformat(start)
+            status = ev.get("status", "unknown")
+            confidence = ev.get("confidence", "unknown")
+            timing = " (time unverified)" if status not in ("scheduled", "moved") or confidence not in ("official", "sources_agree") else ""
+            forecast = ev.get("forecast") or "N/A"
+            previous = ev.get("previous") or "N/A"
+            actual = ev.get("actual") or "N/A"
+            line = (
+                f"- [{ev['impact'].upper()}] {release_az:%I:%M %p} MST{timing}: "
+                f"{ev['title']} | Forecast: {forecast} | Previous: {previous} | "
+                f"Actual: {actual} | Status: {status} | Confidence: {confidence}"
+            )
+            cal_events.append((release_az, line))
 
-            if release.tzinfo is None:
-                match = re.search(r"(?:^|;)TZID=([^;]+)", start_key)
-                tzid = match.group(1).strip('"') if match else "America/New_York"
-                zone = NY_TZ if tzid in ("Eastern Standard Time", "US/Eastern", "America/New_York") else ZoneInfo(tzid)
-                release = release.replace(tzinfo=zone)
+        calendar_text = f"Source: ShowMyTrades economic calendar | Date: {calendar_day}"
+        if calendar_day != now_az.date():
+            calendar_text += " (weekend test: upcoming Monday, NOT today)"
+        if window_start > day_start or window_end < day_end:
+            calendar_text += "\nWARNING: Feed does not cover the entire target day."
 
-            release_az = release.astimezone(AZ_TZ)
-
-            if release_az.date().isoformat() == today_str:
-                cal_events.append(f"- [BLS] {release_az:%I:%M %p} MST: {title}")
-
-        calendar_text = "\n".join(cal_events) if cal_events else "- No releases for today found in the BLS calendar."
-        calendar_text += "\n- Source: Official BLS calendar."
+        calendar_text += "\n" + (
+            "\n".join(line for _, line in sorted(cal_events))
+            if cal_events else "No matching releases found in returned data."
+        )
+        calendar_text += "\nThird-party calendar; verify important releases before trading."
 
     except Exception as exc:
-        calendar_text = f"- BLS calendar UNAVAILABLE: {exc}. Releases remain unverified."
+        calendar_text = f"- Economic calendar UNAVAILABLE: {exc}. Releases remain unverified."
 
-    calendar_text += "\n- Coverage is limited to BLS. Federal Reserve, BEA and Census releases are not yet verified."
     print(calendar_text)
+    market_data += "\nECONOMIC CALENDAR (source data):\n" + calendar_text + "\n"
 
     news_url = "https://finnhub.io/api/v1/news"
     headlines = []
