@@ -19,7 +19,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install required libraries
-        run: pip install yfinance requests google-genai
+        run: pip install yfinance requests google-genai exchange-calendars
 
       - name: Run SPY 0DTE Briefing Script
         env:
@@ -27,4 +27,4 @@ jobs:
           FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
-        run: python spy_briefing.py
+        run: python spy_evening_review.py
