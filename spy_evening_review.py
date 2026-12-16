@@ -1,9 +1,11 @@
 """Session-first evening SPY review; the morning briefing is separate."""
 import math
 import os
+import re
 import smtplib
 import ssl
 import time
+import traceback
 from datetime import datetime, timedelta, time as clock_time, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -13,6 +15,80 @@ AZ_TZ = ZoneInfo("America/Phoenix")
 NY_TZ = ZoneInfo("America/New_York")
 MODEL = "gemini-3.5-flash-lite"  # Preserve the existing working model.
 COMPARISON_SESSIONS = 20
+DATA_RETRY_DELAYS = (20, 60)  # Three total attempts, with waits only between failures.
+
+
+def safe_error_detail(exc):
+    """Keep useful error text without putting credentials or request URLs in logs."""
+    detail = str(exc)
+    secret_values = [
+        value for key, value in os.environ.items()
+        if value and (re.search(r"KEY|TOKEN|SECRET|PASS|CREDENTIAL|COOKIE", key, re.I)
+                      or key == "GMAIL_ADDRESS")
+    ]
+    for value in sorted(secret_values, key=len, reverse=True):
+        detail = detail.replace(value, "[REDACTED]")
+    detail = re.sub(r"https?://\S+", "[URL REDACTED]", detail, flags=re.I)
+    detail = re.sub(
+        r"(?im)(authorization|cookie|password|passwd|api[_-]?key|access[_-]?token|"
+        r"refresh[_-]?token|token|secret)\b[\"']?\s*[:=].*$",
+        r"\1=[REDACTED]", detail,
+    )
+    detail = re.sub(r"\b(Bearer|Basic)\s+\S+", r"\1 [REDACTED]", detail, flags=re.I)
+    detail = " ".join("".join(char if char.isprintable() else " " for char in detail).split())
+    return detail[:500] or "No exception message supplied"
+
+
+def daily_history_context(history, session_date):
+    """Report date coverage only; never dump a provider response or request object."""
+    if history is None:
+        return "history unavailable"
+    try:
+        idx = history.index
+        if idx.tz is not None:
+            idx = idx.tz_convert(NY_TZ)
+        latest = idx.max().date().isoformat() if len(idx) else "none"
+        matches = int((idx.date == session_date).sum())
+        return f"rows={len(history)}; latest_session={latest}; matching_rows={matches}"
+    except Exception as exc:
+        return f"history metadata unavailable ({type(exc).__name__})"
+
+
+def read_daily_with_retry(symbol, session_date, fetch_history, summarize):
+    """Retry fresh retrieval AND validation; retain the same requested session."""
+    attempts = len(DATA_RETRY_DELAYS) + 1
+    for attempt in range(1, attempts + 1):
+        history = None
+        stage = "fetch"
+        try:
+            history = fetch_history()
+            stage = "validation"
+            result = summarize(history)
+        except Exception as exc:
+            # A bounded catch also handles provider/schema errors. The stage and
+            # stack locations distinguish those from our own validation failures.
+            stamp = datetime.now(AZ_TZ).isoformat(timespec="seconds")
+            print(f"[daily-data] {stamp} symbol={symbol} session={session_date} "
+                  f"attempt={attempt}/{attempts} stage={stage} "
+                  f"{type(exc).__name__}: {safe_error_detail(exc)}; "
+                  f"{daily_history_context(history, session_date)}", flush=True)
+            frames = traceback.extract_tb(exc.__traceback__)[-4:]
+            locations = " -> ".join(
+                f"{os.path.basename(frame.filename)}:{frame.lineno} in {frame.name}"
+                for frame in frames
+            )
+            print(f"[daily-data] failure location: {locations}", flush=True)
+            if attempt == attempts:
+                print(f"[daily-data] {symbol}: all {attempts} attempts failed; "
+                      "data remains UNAVAILABLE.", flush=True)
+                raise
+            delay = DATA_RETRY_DELAYS[attempt - 1]
+            print(f"[daily-data] {symbol}: retrying in {delay} seconds.", flush=True)
+            time.sleep(delay)
+        else:
+            print(f"[daily-data] {symbol} session={session_date} validated on "
+                  f"attempt={attempt}/{attempts}.", flush=True)
+            return result
 
 
 def session_pair(as_of):
@@ -44,14 +120,17 @@ def exact_daily_row(history, session_date):
         idx = idx.tz_convert(NY_TZ)
     rows = history.loc[idx.date == session_date]
     if len(rows) != 1:
-        raise ValueError(f"Expected exactly one daily bar for {session_date}")
+        raise ValueError(f"Expected exactly one daily bar for {session_date}; found {len(rows)}")
     return rows.iloc[0]
 
 
-def valid_price(value):
-    value = float(value)
+def valid_price(value, label="market price"):
+    try:
+        value = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid {label}: expected a numeric value") from exc
     if not math.isfinite(value) or value <= 0:
-        raise ValueError("Invalid market price")
+        raise ValueError(f"Invalid {label}: expected a finite positive value, received {value!r}")
     return value
 
 
@@ -73,9 +152,9 @@ def previous_session_dates(session_date, count=COMPARISON_SESSIONS):
 
 
 def checked_ohlc(row):
-    op, hi, lo, close = (valid_price(row[key]) for key in ("Open", "High", "Low", "Close"))
+    op, hi, lo, close = (valid_price(row[key], key) for key in ("Open", "High", "Low", "Close"))
     if not lo <= min(op, close) <= max(op, close) <= hi:
-        raise ValueError("Inconsistent SPY OHLC")
+        raise ValueError(f"Inconsistent SPY OHLC: Open={op}, High={hi}, Low={lo}, Close={close}")
     return op, hi, lo, close
 
 
@@ -306,16 +385,27 @@ def main():
     prior_dates = previous_session_dates(reviewed)
     close = None
     try:
-        history = yf.Ticker("SPY").history(period="3mo", interval="1d", auto_adjust=False, raise_errors=True)
-        close, spy_text = spy_summary(history, reviewed, prior_dates)
+        close, spy_text = read_daily_with_retry(
+            "SPY", reviewed,
+            lambda: yf.Ticker("SPY").history(period="3mo", interval="1d", auto_adjust=False,
+                                             raise_errors=True, timeout=20),
+            lambda history: spy_summary(history, reviewed, prior_dates),
+        )
     except Exception as exc:
-        spy_text = f"SPY session {reviewed}: UNAVAILABLE ({type(exc).__name__}); no older quote substituted."
+        spy_text = (f"SPY session {reviewed}: UNAVAILABLE ({type(exc).__name__}); "
+                    f"{len(DATA_RETRY_DELAYS) + 1} data attempts failed; no older quote substituted. "
+                    "See execution logs for failure details.")
     vix_level = None
     try:
-        history = yf.Ticker("^VIX").history(period="1mo", interval="1d", auto_adjust=False, raise_errors=True)
-        vix_level, vix_text = vix_summary(history, reviewed, prior_dates[-1])
+        vix_level, vix_text = read_daily_with_retry(
+            "^VIX", reviewed,
+            lambda: yf.Ticker("^VIX").history(period="1mo", interval="1d", auto_adjust=False,
+                                              raise_errors=True, timeout=20),
+            lambda history: vix_summary(history, reviewed, prior_dates[-1]),
+        )
     except Exception as exc:
-        vix_text = f"UNAVAILABLE ({type(exc).__name__}); no older quote substituted."
+        vix_text = (f"UNAVAILABLE ({type(exc).__name__}); {len(DATA_RETRY_DELAYS) + 1} data attempts failed; "
+                    "no older quote substituted. See execution logs for failure details.")
     move_text = "UNAVAILABLE"
     if close is not None and vix_level is not None:
         move = close * (vix_level / 100.0) / math.sqrt(252)
