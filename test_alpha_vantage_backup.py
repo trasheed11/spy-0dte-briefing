@@ -93,6 +93,7 @@ class AlphaVantageTests(unittest.TestCase):
             REVIEWED, self.prior, Mock(return_value=valid_history()), alpha)
         self.assertEqual(close, 101)
         self.assertIn("Yahoo", source)
+        self.assertNotIn("Volume caution", text)
         alpha.assert_not_called()
 
     def test_three_failed_yahoo_attempts_then_alpha(self):
@@ -103,6 +104,8 @@ class AlphaVantageTests(unittest.TestCase):
         alpha.assert_called_once()
         self.assertEqual(close, 101)
         self.assertIn("Alpha Vantage", source)
+        self.assertIn("Volume caution", text)
+        self.assertIn("Alpha Vantage only", text)
         self.assertIn("1.00x", text)
 
     def test_yahoo_recovers_without_alpha(self):

@@ -162,6 +162,11 @@ def read_spy_with_backup(session_date, prior_dates, yahoo_fetch, alpha_fetch):
     try:
         close, summary = checked_alpha_spy_summary(alpha_fetch(), session_date, prior_dates)
         print(f"[daily-data] SPY session={session_date} Alpha Vantage validated.", flush=True)
+        summary += (
+            "\n- Volume caution: Daily volume and its prior-session comparison use "
+            "Alpha Vantage only. Share counts can differ from other feeds and "
+            "have not been independently verified for this report."
+        )
         return close, summary, "Alpha Vantage (backup; raw daily OHLCV)"
     except Exception as exc:
         print(f"[daily-data] Alpha Vantage SPY session={session_date} "
