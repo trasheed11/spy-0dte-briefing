@@ -91,6 +91,92 @@ def read_daily_with_retry(symbol, session_date, fetch_history, summarize):
             return result
 
 
+def alpha_vantage_spy_history(requests):
+    """Fetch raw SPY daily bars, using only the compact (free-tier) endpoint."""
+    import pandas as pd
+
+    key = os.environ.get("ALPHA_VANTAGE_API_KEY", "").strip()
+    if not key:
+        raise ValueError("Alpha Vantage API key is not configured")
+    response = requests.get(
+        "https://www.alphavantage.co/query",
+        params={"function": "TIME_SERIES_DAILY", "symbol": "SPY",
+                "outputsize": "compact", "datatype": "json", "apikey": key},
+        timeout=20,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict):
+        raise ValueError("Unexpected Alpha Vantage response")
+    for field in ("Error Message", "Note", "Information"):
+        if field in payload:
+            # Never print arbitrary provider response bodies or credentials.
+            raise ValueError(f"Alpha Vantage returned {field}; check plan or request limits")
+    metadata = payload.get("Meta Data")
+    series = payload.get("Time Series (Daily)")
+    if not isinstance(metadata, dict) or metadata.get("2. Symbol") != "SPY":
+        raise ValueError("Alpha Vantage response does not identify SPY")
+    if not isinstance(series, dict) or not series:
+        raise ValueError("Alpha Vantage daily series missing or empty")
+    columns = {"1. open": "Open", "2. high": "High", "3. low": "Low",
+               "4. close": "Close", "5. volume": "Volume"}
+    rows = {}
+    for day, bar in series.items():
+        # The provider labels bars by exchange date. Skip unusable rows so
+        # unrelated history cannot suppress a valid reviewed session.
+        if not isinstance(day, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            continue
+        try:
+            stamp = datetime.strptime(day, "%Y-%m-%d").date()
+            if not isinstance(bar, dict):
+                continue
+            row = {dest: valid_price(bar[src], dest) for src, dest in columns.items()}
+            checked_ohlc(row)
+        except (KeyError, ValueError, TypeError, OverflowError):
+            continue
+        rows[stamp] = row
+    if not rows:
+        raise ValueError("No valid Alpha Vantage daily bars")
+    history = pd.DataFrame.from_dict(rows, orient="index")
+    history.index = pd.DatetimeIndex(history.index).tz_localize(NY_TZ)
+    return history.sort_index()
+
+
+def checked_alpha_spy_summary(history, session_date, prior_dates):
+    """Require a valid current bar. Existing comparison checks handle gaps."""
+    row = exact_daily_row(history, session_date)
+    valid_price(row["Volume"], "Volume")
+    return spy_summary(history, session_date, prior_dates)
+
+
+def read_spy_with_backup(session_date, prior_dates, yahoo_fetch, alpha_fetch):
+    """Keep Yahoo first; only use Alpha Vantage after all Yahoo retries fail."""
+    try:
+        close, summary = read_daily_with_retry(
+            "SPY", session_date, yahoo_fetch,
+            lambda data: spy_summary(data, session_date, prior_dates),
+        )
+        return close, summary, "Yahoo Finance via yfinance"
+    except Exception:
+        print("[daily-data] SPY Yahoo attempts exhausted; trying Alpha Vantage.", flush=True)
+    try:
+        close, summary = checked_alpha_spy_summary(alpha_fetch(), session_date, prior_dates)
+        print(f"[daily-data] SPY session={session_date} Alpha Vantage validated.", flush=True)
+        summary += (
+            "\n- Volume caution: Daily volume and its prior-session comparison use "
+            "Alpha Vantage only. Share counts can differ from other feeds and "
+            "have not been independently verified for this report."
+        )
+        return close, summary, "Alpha Vantage (backup; raw daily OHLCV)"
+    except Exception as exc:
+        print(f"[daily-data] Alpha Vantage SPY session={session_date} "
+              f"{type(exc).__name__}: {safe_error_detail(exc)}", flush=True)
+        return None, (f"SPY session {session_date}: UNAVAILABLE; "
+                      f"all {len(DATA_RETRY_DELAYS) + 1} Yahoo attempts and the "
+                      "Alpha Vantage backup failed; no older quote substituted. "
+                      "See execution logs for failure details."), "UNAVAILABLE (Yahoo and Alpha Vantage failed)"
+
+
 def session_pair(as_of):
     """Latest completed NYSE session and the next scheduled NYSE session."""
     import exchange_calendars as xcals
@@ -383,18 +469,12 @@ def main():
     now = datetime.now(AZ_TZ)
     reviewed, target, opens, closes = session_pair(now)
     prior_dates = previous_session_dates(reviewed)
-    close = None
-    try:
-        close, spy_text = read_daily_with_retry(
-            "SPY", reviewed,
-            lambda: yf.Ticker("SPY").history(period="3mo", interval="1d", auto_adjust=False,
-                                             raise_errors=True, timeout=20),
-            lambda history: spy_summary(history, reviewed, prior_dates),
-        )
-    except Exception as exc:
-        spy_text = (f"SPY session {reviewed}: UNAVAILABLE ({type(exc).__name__}); "
-                    f"{len(DATA_RETRY_DELAYS) + 1} data attempts failed; no older quote substituted. "
-                    "See execution logs for failure details.")
+    close, spy_text, spy_source = read_spy_with_backup(
+        reviewed, prior_dates,
+        lambda: yf.Ticker("SPY").history(period="3mo", interval="1d", auto_adjust=False,
+                                         raise_errors=True, timeout=20),
+        lambda: alpha_vantage_spy_history(requests),
+    )
     vix_level = None
     try:
         vix_level, vix_text = read_daily_with_retry(
@@ -419,7 +499,8 @@ Checked: {checked:%Y-%m-%d %I:%M:%S %p MST}
 Session reviewed: {reviewed}
 Next scheduled NYSE session: {target}
 Next regular session: {opens:%I:%M %p}–{closes:%I:%M %p} MST (verify exchange schedule before trading)
-Market data source: Yahoo Finance via yfinance; daily feed may be delayed or revised.
+SPY market data source: {spy_source}; daily feed may be delayed or revised.
+VIX market data source: Yahoo Finance via yfinance only.
 
 {spy_text}
 - VIX: {vix_text}
