@@ -60,15 +60,32 @@ class AlphaVantageTests(unittest.TestCase):
             review.alpha_vantage_spy_history(requests)
         requests.get.assert_not_called()
 
-    def test_bad_price_and_invalid_date_rejected(self):
+    def test_bad_price_and_invalid_date_cannot_replace_reviewed_bar(self):
         data = payload()
-        data["Time Series (Daily)"][REVIEWED.isoformat()]["4. close"] = "NaN"
+        series = data["Time Series (Daily)"]
+        series["not-a-date"] = dict(series[REVIEWED.isoformat()])
+        series[REVIEWED.isoformat()]["4. close"] = "NaN"
+        history = review.alpha_vantage_spy_history(self.fake_requests(data))
         with self.assertRaises(ValueError):
-            review.alpha_vantage_spy_history(self.fake_requests(data))
+            review.checked_alpha_spy_summary(history, REVIEWED, self.prior)
+
+    def test_damage_outside_comparison_window_does_not_hide_good_prices(self):
         data = payload()
-        data["Time Series (Daily)"]["not-a-date"] = {}
-        with self.assertRaises(ValueError):
-            review.alpha_vantage_spy_history(self.fake_requests(data))
+        data["Time Series (Daily)"]["2026-10-15"] = {"4. close": "NaN"}
+        history = review.alpha_vantage_spy_history(self.fake_requests(data))
+        close, text = review.checked_alpha_spy_summary(history, REVIEWED, self.prior)
+        self.assertEqual(close, 101)
+        self.assertIn("1.00x", text)
+
+    def test_missing_prior_session_disables_comparisons_without_substitution(self):
+        data = payload()
+        del data["Time Series (Daily)"][self.prior[-1].isoformat()]
+        history = review.alpha_vantage_spy_history(self.fake_requests(data))
+        close, text = review.checked_alpha_spy_summary(history, REVIEWED, self.prior)
+        self.assertEqual(close, 101)
+        self.assertIn("19/20 expected bars usable", text)
+        self.assertIn("no older bar substituted", text)
+        self.assertNotIn("1.00x", text)
 
     def test_yahoo_success_never_calls_backup(self):
         alpha = Mock()
@@ -95,13 +112,13 @@ class AlphaVantageTests(unittest.TestCase):
         self.assertIn("Yahoo", review.read_spy_with_backup(REVIEWED, self.prior, yahoo, alpha)[2])
         alpha.assert_not_called()
 
-    def test_backup_rejects_stale_duplicate_invalid_or_missing_prior(self):
+    def test_backup_rejects_stale_duplicate_or_invalid_reviewed_bar(self):
         history = valid_history()
         bad_ohlc = history.copy()
         bad_ohlc.iloc[-1, 1] = 99
         bad_vol = history.copy()
         bad_vol.iloc[-1, -1] = 0
-        for data in (history.iloc[:-1], history.iloc[1:], pd.concat([history, history.iloc[-1:]]),
+        for data in (history.iloc[:-1], pd.concat([history, history.iloc[-1:]]),
                      bad_ohlc, bad_vol):
             with self.subTest(data=data):
                 result = review.read_spy_with_backup(

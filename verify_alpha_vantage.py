@@ -12,6 +12,12 @@ def main():
     try:
         history = review.alpha_vantage_spy_history(requests)
         close, _ = review.checked_alpha_spy_summary(history, reviewed, prior)
+        # Require complete coverage in this diagnostic. In production, gaps
+        # disable the affected comparisons while retaining valid daily prices.
+        for day in prior:
+            bar = review.exact_daily_row(history, day)
+            review.checked_ohlc(bar)
+            review.valid_price(bar["Volume"], "Volume")
         row = review.exact_daily_row(history, reviewed)
         # Exercise failover with the real, already validated response.
         yahoo = Mock(side_effect=TimeoutError("simulated Yahoo failure"))

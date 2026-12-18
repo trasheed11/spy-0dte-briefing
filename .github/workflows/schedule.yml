@@ -1,10 +1,12 @@
 name: Daily SPY 0DTE Briefing
 
 on:
-  schedule:
-    # Runs at 01:17 UTC = 6:17 PM Arizona Time (MST) Monday through Friday
-    - cron: '17 1 * * 2-6'
-  workflow_dispatch: # Allows you to click a button to test it immediately
+  push:
+    branches: [alpha-vantage-spy-backup]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   run-briefing:
@@ -21,22 +23,10 @@ jobs:
       - name: Install required libraries
         run: pip install yfinance requests google-genai exchange-calendars
 
-      - name: Run offline regression tests (non-main manual runs only)
-        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+      - name: Run offline regression tests
         run: python -m unittest discover -v
 
-      - name: Verify Alpha Vantage (non-main manual runs only)
-        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+      - name: Verify Alpha Vantage
         env:
           ALPHA_VANTAGE_API_KEY: ${{ secrets.ALPHA_VANTAGE_API_KEY }}
         run: python verify_alpha_vantage.py
-
-      - name: Run SPY 0DTE Briefing Script
-        if: github.ref == 'refs/heads/main'
-        env:
-          ALPHA_VANTAGE_API_KEY: ${{ secrets.ALPHA_VANTAGE_API_KEY }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
-          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
-          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
-        run: python spy_evening_review.py

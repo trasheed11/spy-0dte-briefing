@@ -122,24 +122,30 @@ def alpha_vantage_spy_history(requests):
                "4. close": "Close", "5. volume": "Volume"}
     rows = {}
     for day, bar in series.items():
-        # These are session dates, not UTC timestamps.
+        # The provider labels bars by exchange date. Skip unusable rows so
+        # unrelated history cannot suppress a valid reviewed session.
         if not isinstance(day, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
-            raise ValueError("Invalid Alpha Vantage session date")
-        stamp = datetime.strptime(day, "%Y-%m-%d").date()
-        if not isinstance(bar, dict):
-            raise ValueError("Invalid Alpha Vantage daily bar")
-        rows[stamp] = {dest: valid_price(bar[src], dest) for src, dest in columns.items()}
+            continue
+        try:
+            stamp = datetime.strptime(day, "%Y-%m-%d").date()
+            if not isinstance(bar, dict):
+                continue
+            row = {dest: valid_price(bar[src], dest) for src, dest in columns.items()}
+            checked_ohlc(row)
+        except (KeyError, ValueError, TypeError, OverflowError):
+            continue
+        rows[stamp] = row
+    if not rows:
+        raise ValueError("No valid Alpha Vantage daily bars")
     history = pd.DataFrame.from_dict(rows, orient="index")
     history.index = pd.DatetimeIndex(history.index).tz_localize(NY_TZ)
     return history.sort_index()
 
 
 def checked_alpha_spy_summary(history, session_date, prior_dates):
-    """Require all 21 expected bars before trusting the backup."""
-    for day in [*prior_dates, session_date]:
-        row = exact_daily_row(history, day)
-        checked_ohlc(row)
-        valid_price(row["Volume"], "Volume")
+    """Require a valid current bar. Existing comparison checks handle gaps."""
+    row = exact_daily_row(history, session_date)
+    valid_price(row["Volume"], "Volume")
     return spy_summary(history, session_date, prior_dates)
 
 
